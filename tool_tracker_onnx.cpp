@@ -604,6 +604,7 @@ int main(int argc, char** argv) {
 
     // ── Webcam ───────────────────────────────────────────────────────────
     cv::VideoCapture cap(0);
+    cap.set(cv::CAP_PROP_BUFFERSIZE, 1);   // keep only the newest frame
     if(!cap.isOpened()){
         std::cerr << "ERROR: Cannot open webcam 0.\n"; return 1;
     }
@@ -655,6 +656,7 @@ int main(int argc, char** argv) {
     std::vector<ToolRecord>   history;   // REMOVED records for session summary
 
     TP session_start = Clock::now();
+    double prev_imu_t = -1;   // (6d) IMU time of previous frame, for rotation rate
     int frame_idx = 0;
 
     // Rolling FPS
@@ -685,6 +687,10 @@ int main(int argc, char** argv) {
     long frames_written = 0;
     TP   rec_start = Clock::now();
 
+    // ── Paired-error CSV (6d): one row per matched track per frame ────
+    std::ofstream csv("paired_error.csv");
+    csv << "frame,t_s,comp_on,rot_rate_deg_s,track_id,raw_err_px,warped_err_px\n";
+
     // ── Main loop ─────────────────────────────────────────────────────────
     //Loop through every frame
     while(!g_stop) {                    // Ctrl+C sets g_stop -> loop ends cleanly
@@ -702,15 +708,26 @@ int main(int argc, char** argv) {
         // ── Camera orientation + pixel motion ───────────────────
         Homography H_cam{};          // how the image moved since last frame
         bool  have_H = false;
+        double rot_rate_dps = 0;     // camera rotation rate this frame, deg/s
         float cross_x = -100, cross_y = -100;   // crosshair position (off-screen until ready)
         if(imu_on && imu_s.ready) {
             eskf::Mat3 R_wc = camera_orientation(imu_s.q, R_bc);      // camera -> world
-            if(have_prev) { H_cam = rotation_homography(cam, R_wc_prev, R_wc); have_H = true; }
+            if(have_prev) {
+                H_cam = rotation_homography(cam, R_wc_prev, R_wc); have_H = true;
+                // inter-frame rotation angle from the relative rotation
+                eskf::Mat3 R_rel = R_wc.T() * R_wc_prev;
+                double tr = R_rel.a[0] + R_rel.a[4] + R_rel.a[8];
+                double c = std::clamp((tr - 1.0) / 2.0, -1.0, 1.0);
+                double ang_deg = std::acos(c) * 180.0 / M_PI;
+                if(prev_imu_t >= 0 && imu_s.t > prev_imu_t)
+                    rot_rate_dps = ang_deg / (imu_s.t - prev_imu_t);
+            }
             if(!have_anchor) { R_anchor = R_wc; have_anchor = true; }
             Homography H_anchor = rotation_homography(cam, R_anchor, R_wc);
             if(!apply_homography(H_anchor, (float)cam.cx, (float)cam.cy, cross_x, cross_y))
                 cross_x = cross_y = -100;                              // behind camera: hide it
             R_wc_prev = R_wc; have_prev = true;
+            prev_imu_t = imu_s.t;
         }
 
         // ── Inference ────────────────────────────────────────────────────
@@ -741,8 +758,20 @@ int main(int argc, char** argv) {
                                               frame.cols, frame.rows);
 
         // ── ByteTrack update ─────────────────────────────────────────────
-        std::vector<TrackedBox> active_tracks = tracker.update(dets, (comp_on && have_H) ? &H_cam : nullptr);
-
+        std::vector<TrackedBox> active_tracks = tracker.update(dets, have_H ? &H_cam : nullptr, comp_on);
+        // ── Paired-error CSV rows (6d): one per matched track ────────────
+        // Every returned track was matched this frame (unmatched ones go to
+        // `lost`), so det_cx/det_cy is fresh. New tracks have raw==warped==det
+        // (error 0) — analyze.py drops each track's first row.
+        double t_s = elapsed_sec(session_start);
+        for(const auto& tb : active_tracks) {
+            double raw_err    = std::hypot(tb.raw_cx - tb.det_cx, tb.raw_cy - tb.det_cy);
+            double warped_err = std::hypot(tb.warped_cx - tb.det_cx, tb.warped_cy - tb.det_cy);
+            csv << frame_idx << ',' << t_s << ',' << (comp_on ? 1 : 0) << ','
+                << rot_rate_dps << ',' << tb.track_id << ','
+                << raw_err << ',' << warped_err << '\n';
+        }
+        csv.flush();
         // Which track IDs are visible this frame
         std::map<int, TrackedBox> visible;
         for(const auto& tb : active_tracks) visible[tb.track_id] = tb;
@@ -864,6 +893,7 @@ int main(int argc, char** argv) {
 
     // ── Cleanup ───────────────────────────────────────────────────────────
     cap.release();
+    csv.close();  
     //release vid capture
     if(opt.record) { writer.release(); std::cout << "Saved video: " << rec_path << "\n"; }
     if(!opt.headless) cv::destroyAllWindows();

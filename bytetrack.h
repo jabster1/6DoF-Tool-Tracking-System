@@ -37,6 +37,8 @@ struct TBox {
 struct TrackedBox {
     float x1, y1, x2, y2, score;
     int   cls, track_id;
+    // Paired-error centres, in pixels
+    float raw_cx, raw_cy, warped_cx, warped_cy, det_cx, det_cy;
 };
 
 // ─────────────────────────────────────────────────────────────────────────────
@@ -249,6 +251,10 @@ struct STrack {
     int          time_since_update;  // frames since last detection match
     bool         is_activated;
     KalmanBoxTracker kf;
+    // Paired-error bookkeeping (6a): centres in pixels, recorded every frame.
+    float raw_cx = 0.f, raw_cy = 0.f;       // Kalman prediction, before warp
+    float warped_cx = 0.f, warped_cy = 0.f; // prediction after warp
+    float det_cx = 0.f, det_cy = 0.f;       // matched detection centre
 
     STrack() = default;
 
@@ -263,6 +269,8 @@ struct STrack {
         float cx = (det.x1+det.x2)*.5f, cy = (det.y1+det.y2)*.5f;
         float w  =  det.x2-det.x1,      h  =  det.y2-det.y1;
         kf.init(cx, cy, w, h);
+        raw_cx = warped_cx = det_cx = cx;
+        raw_cy = warped_cy = det_cy = cy;
     }
 
     void predict() {
@@ -271,10 +279,13 @@ struct STrack {
             kf.x[4]=kf.x[5]=kf.x[6]=kf.x[7]=0.f;
         kf.predict();
         box = kf.predicted_box(score, cls);
+        raw_cx = kf.x[0]; raw_cy = kf.x[1];
+        warped_cx = raw_cx; warped_cy = raw_cy;   // no warp yet
     }
 
     void update(const TBox& det) {
         float cx=(det.x1+det.x2)*.5f, cy=(det.y1+det.y2)*.5f;
+        det_cx = cx; det_cy = cy;
         float w=det.x2-det.x1,        h=det.y2-det.y1;
         kf.update(cx, cy, w, h);
         box = kf.predicted_box(det.score, det.cls);
@@ -286,17 +297,22 @@ struct STrack {
 
     // Move this track's predicted centre by the camera-rotation homography H
     // (row-major 3x3). Called after predict(), before IoU matching.
-    void warp(const std::array<float,9>& H) {
+    // Always records the warped centre; only moves the box when apply=true.
+    void warp(const std::array<float,9>& H, bool apply = true) {
         float x = kf.x[0], y = kf.x[1];               // predicted box centre (pixels)
         float w = H[6]*x + H[7]*y + H[8];             // projective divisor
         if (w <= 1e-6f) return;                       // point went behind camera, skip
-        kf.x[0] = (H[0]*x + H[1]*y + H[2]) / w;       // new centre x
-        kf.x[1] = (H[3]*x + H[4]*y + H[5]) / w;       // new centre y
+        float nx = (H[0]*x + H[1]*y + H[2]) / w;      // new centre x
+        float ny = (H[3]*x + H[4]*y + H[5]) / w;      // new centre y
+        warped_cx = nx; warped_cy = ny;               // record it either way
+        if(!apply) return;                            // OFF run: counterfactual only
+        kf.x[0] = nx; kf.x[1] = ny;
         box = kf.predicted_box(score, cls);           // rebuild the box from the KF state
     }
 
     TrackedBox to_tracked() const {
-        return {box.x1,box.y1,box.x2,box.y2, score, cls, id};
+        return {box.x1,box.y1,box.x2,box.y2, score, cls, id,
+                raw_cx, raw_cy, warped_cx, warped_cy, det_cx, det_cy};
     }
 };
 
@@ -348,7 +364,8 @@ struct BYTETracker {
     static int tracks_created() { return STrack::next_id; }
 
     std::vector<TrackedBox> update(const std::vector<TBox>& detections,
-                                   const std::array<float,9>* camera_motion = nullptr) {
+                               const std::array<float,9>* camera_motion = nullptr,
+                               bool apply_warp = true) {
         // ── Split detections ─────────────────────────────────────────────
         std::vector<TBox> det_hi, det_lo;
         for(const auto& d : detections)
@@ -363,8 +380,8 @@ struct BYTETracker {
         // camera's rotation since last frame, so IoU matching compares
         // against where the object actually is in THIS frame.
         if(camera_motion) {
-            for(auto& t : tracked) t.warp(*camera_motion);
-            for(auto& t : lost)    t.warp(*camera_motion);
+            for(auto& t : tracked) t.warp(*camera_motion, apply_warp);
+            for(auto& t : lost)    t.warp(*camera_motion, apply_warp);
         }
 
         // ── Stage 1: high-conf dets → active tracked tracks ──────────────
