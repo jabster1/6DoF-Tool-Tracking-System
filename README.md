@@ -10,10 +10,29 @@ A real-time computer vision system for industrial tool tracking using a fine tun
 mkdir -p build && cd build
 cmake ..
 make -j$(nproc)
+
+# Plain tracking (no IMU)
 ./tool_tracker_trt
+
+# IMU running, compensation OFF (warp computed and logged, not applied)
+./tool_tracker_trt --imu --headless --calib ../camera.yaml --cam-axes +x,-z,+y --record run_off.avi
+
+# IMU compensation ON
+./tool_tracker_trt --imu-comp --headless --calib ../camera.yaml --cam-axes +x,-z,+y --record run_on.avi
 ```
 
-Make sure your webcam is connected. Detections will be logged to `logs/tool_log.txt`.
+| Flag | What it does |
+| --- | --- |
+| `--imu` | Starts the BNO055 + ESKF thread; logs the IMU warp without applying it |
+| `--imu-comp` | Same as `--imu`, and applies the warp to ByteTrack's predictions |
+| `--calib ../camera.yaml` | Loads the calibrated camera intrinsics (from `calibrate_camera.py`) |
+| `--cam-axes +x,-z,+y` | IMU to camera axis mapping for this mount |
+| `--headless` | No display window (for SSH) |
+| `--record file.avi` | Saves the annotated video |
+
+Keep the camera still for about 2 s after start-up while the IMU calibrates. Each IMU run writes `paired_error.csv` to `build/`; analyze it with `python3 analyze.py off.csv on.csv`.
+
+Detections will be logged to `logs/tool_log.txt`.
 
 ---
 
