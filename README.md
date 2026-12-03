@@ -114,8 +114,8 @@ Webcam Feed ──▶ ONNX Runtime (C++ Inference) ──▶ 6DoF Pose Estimator
 | Logging to track and audit tools based on ID | ✅ Complete |
 | Kalman Filter Implementation | ✅ Complete |
 | TensorRT implementation and Jetson Orin Nano Hardware Integration | ✅ Complete |
-| IMU Sensor Fusion Implementation with Arduino BNO055 and soldering/wiring to the Jetson | In Progress |
-| EKF State Estimation Extension | In Progress |
+| IMU Sensor Fusion Implementation with Arduino BNO055 and soldering/wiring to the Jetson | ✅ Complete |
+| EKF State Estimation Extension | ✅ Complete |
 
 ---
 
